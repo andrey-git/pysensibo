@@ -47,3 +47,4 @@ async def test_get_devices_error(
         client = SensiboClient("test-key", session)
         with patch("pysensibo.asyncio.sleep"), pytest.raises(error):
             await client.async_get_devices()
+    aresponses.assert_plan_strictly_followed()
