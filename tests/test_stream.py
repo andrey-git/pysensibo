@@ -258,8 +258,15 @@ async def test_stream_other_error(api: FakeApi, client: SensiboClient) -> None:
         return web.Response(text="not here", status=404)
 
     api.handler = fail
-    with pytest.raises(SensiboError, match="not here"):
+    with pytest.raises(SensiboError, match="not here") as error:
         _ = [event async for event in client.async_stream_events()]
+    assert error.value.retry_after is None
+
+
+def test_retry_after_of_base_error() -> None:
+    """Each SensiboError can have the seconds to wait."""
+    assert SensiboError("Too many requests", retry_after=60).retry_after == 60
+    assert SensiboError("API error").retry_after is None
 
 
 async def test_stream_ignores_events_without_a_json_object(

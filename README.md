@@ -39,16 +39,31 @@ async for event in client.async_stream_events():
         data = await client.async_get_devices_data()
 ```
 
+Each event is a `SensiboEvent`: `name` is one of the names below and `data` is the
+JSON object of the event. `id` is the device or the motion sensor of the event, and
+`device_id` is the device, also for an event of its motion sensor.
+
 - `hello`: the stream is open, get the devices now.
-- `measurements`: new measurements of a device or a motion sensor.
-  `update_measurements` puts them into the data.
+- `measurements`: new measurements of a device or a motion sensor. The event has the
+  same measurements object as the result of `async_get_devices_data`.
+  `update_measurements` puts it into `data.raw` and `data.parsed` in place. It
+  returns `False` when the device or the motion sensor is not in the data: get the
+  devices again in that case.
 - `changed`: something else changed on the device (the AC state, a timer, the
   connection...), get the devices again.
 - `resync`: the API closes the stream, open it again.
 
 The iteration stops when the API closes the stream (at least one time in some
 hours). Open it again after a delay with a random part, and make the delay longer
-after each failure. `StreamUnavailableError` means that the API does not accept the
-stream now: wait at least its `retry_after` seconds. While the stream is not open,
-poll as before. While it is open, a slow poll (15 minutes or more) is still
-necessary, because not every field has an event.
+after each failure. While the stream is not open, poll as before. While it is open,
+a slow poll (15 minutes or more) is still necessary, because not every field has an
+event.
+
+Errors of `async_stream_events`:
+
+- `StreamUnavailableError`: the API does not accept the stream now. Wait at least
+  its `retry_after` seconds. `retry_after` is an attribute of each `SensiboError`
+  and is `None` when the API gave no value.
+- `AuthenticationError`: the API key is not valid.
+- `aiohttp.ClientError` or `TimeoutError`: the connection broke. The API sends a
+  heartbeat every 120 seconds, and the read timeout is 5 minutes.

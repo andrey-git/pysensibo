@@ -119,11 +119,7 @@ class SensiboDevice:
 
 @dataclass
 class SensiboEvent:
-    """An event from the event stream of the Sensibo API.
-
-    name: "hello", "measurements", "changed" or "resync"
-    data: the JSON object of the event
-    """
+    """Dataclass for an event of the event stream."""
 
     name: str
     data: dict[str, Any]

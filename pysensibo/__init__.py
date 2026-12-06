@@ -641,26 +641,7 @@ class SensiboClient:
         return await self._patch(APIV2 + f"/pods/{uid}/acStates/{name}", params, data)
 
     async def async_stream_events(self) -> AsyncIterator[SensiboEvent]:
-        """Listen to the event stream of the Sensibo API (Server-Sent Events).
-
-        The stream tells that a device changed, so the devices do not have to
-        be polled frequently. It stays open for hours. The events:
-
-        hello: the stream is open, get the devices now.
-        measurements: new measurements of a device or a motion sensor, see
-          update_measurements.
-        changed: something else changed on the device (the AC state, a timer,
-          the connection...), get the device again.
-        resync: the API closes the stream, open it again.
-
-        The iteration stops when the API closes the stream. Open it again after
-        a delay with a random part, and make the delay longer after each failure.
-        Raises StreamUnavailableError when the API does not accept the stream
-        now (wait at least its retry_after), and aiohttp.ClientError or
-        TimeoutError when the connection breaks. Without an open stream, poll
-        the devices as before. With an open stream, a slow poll (15 minutes or
-        more) is still necessary, because not every field has an event.
-        """
+        """Yield the events of the event stream until the API closes it."""
         headers = {"Accept": "text/event-stream", "X-Api-Key": self.api_key}
         timeout = ClientTimeout(
             total=None,
@@ -790,15 +771,7 @@ class SensiboClient:
 
 
 def update_measurements(data: SensiboData, event: SensiboEvent) -> bool:
-    """Put the measurements of a "measurements" event into the data.
-
-    The event has the same measurements object as the device (or the motion
-    sensor) in the result of async_get_devices_data. Both data.raw and
-    data.parsed are updated in place.
-
-    Returns False when the device or the motion sensor of the event is not in
-    the data. Get the devices again in that case.
-    """
+    """Update data with a measurements event, False if its device is unknown."""
     measurements = event.data.get("measurements")
     device_id = event.device_id
     if not isinstance(measurements, dict) or device_id is None:

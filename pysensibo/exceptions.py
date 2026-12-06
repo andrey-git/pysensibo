@@ -8,9 +8,10 @@ from typing import Any
 class SensiboError(Exception):
     """Error from Sensibo api."""
 
-    def __init__(self, *args: Any) -> None:
+    def __init__(self, *args: Any, retry_after: float | None = None) -> None:
         """Initialize the exception."""
         Exception.__init__(self, *args)
+        self.retry_after = retry_after
 
 
 class AuthenticationError(Exception):
@@ -22,12 +23,4 @@ class AuthenticationError(Exception):
 
 
 class StreamUnavailableError(SensiboError):
-    """The event stream is not available now.
-
-    retry_after: seconds to wait before the next attempt, if the API gave them.
-    """
-
-    def __init__(self, *args: Any, retry_after: float | None = None) -> None:
-        """Initialize the exception."""
-        SensiboError.__init__(self, *args)
-        self.retry_after = retry_after
+    """The event stream is not available now."""
