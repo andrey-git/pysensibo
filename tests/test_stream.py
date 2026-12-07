@@ -1,7 +1,5 @@
 """Tests for the event stream."""
 
-from __future__ import annotations
-
 import copy
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -331,6 +329,36 @@ async def test_update_measurements_is_the_same_as_a_new_fetch(
     assert data.parsed["AAZZAAZZ"].pm25_pure is PureAQI.MODERATE
     # the event has no roomIsOccupied: the value stays
     assert data.raw["result"][0]["measurements"]["roomIsOccupied"] is True
+
+
+@pytest.mark.parametrize("main_sensor", [None, {"id": "OTHER"}])
+async def test_update_measurements_of_a_motion_sensor_that_is_not_the_main_sensor(
+    client: SensiboClient, main_sensor: dict[str, Any] | None
+) -> None:
+    """The device keeps its own temperature and humidity."""
+    devices = copy.deepcopy(DEVICES)
+    if main_sensor is not None:
+        main_sensor = {**devices["result"][0]["mainMeasurementsSensor"], **main_sensor}
+    devices["result"][0]["mainMeasurementsSensor"] = main_sensor
+    data = await _devices_data(client, copy.deepcopy(devices))
+    device_temp = data.parsed["ABC999111"].temp
+    sensor = {"temperature": 19.5, "humidity": 60, "motion": False, "rssi": -70}
+
+    assert update_measurements(
+        data,
+        SensiboEvent(
+            EVENT_MEASUREMENTS,
+            {"id": "AABBCC", "podId": "ABC999111", "measurements": sensor},
+        ),
+    )
+
+    changed = copy.deepcopy(devices)
+    changed["result"][0]["motionSensors"][0]["measurements"].update(sensor)
+    expected = await _devices_data(client, changed)
+    assert data.parsed == expected.parsed
+    assert data.raw == expected.raw
+    assert data.parsed["ABC999111"].motion_sensors["AABBCC"].temperature == 19.5
+    assert data.parsed["ABC999111"].temp == device_temp
 
 
 @pytest.mark.parametrize(

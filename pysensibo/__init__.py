@@ -88,18 +88,6 @@ class SensiboClient:
             serial: str = dev["serial"]
             name: str = dev["room"]["name"]
 
-            measure: dict[str, Any] = dev["measurements"]
-            temperature: float | None = measure.get("temperature")
-            feelslike: float | None = measure.get("feelsLike")
-            humidity: float | None = measure.get("humidity")
-            # Add in new sensors for AirQ + Element model
-            tvoc: int | None = measure.get("tvoc")
-            co2: int | None = measure.get("co2")
-            # Add information for Element model
-            etoh: float | None = measure.get("etoh")
-            iaq: int | None = measure.get("iaq")
-            rcda: float | None = measure.get("rcda")
-
             location: str = dev["location"]["id"]
             location_name: str = dev["location"]["name"]
             auto_off: bool = dev["autoOffEnabled"]
@@ -224,13 +212,6 @@ class SensiboClient:
             calibration_temp: float | None = calibration.get("temperature")
             calibration_hum: float | None = calibration.get("humidity")
 
-            # Sky plus supports functionality to use motion sensor as sensor for temp and humidity
-            # In that case the user has it as main sensor we will use those temperature and humidity values
-            if main_sensor := dev["mainMeasurementsSensor"]:
-                measurements = main_sensor["measurements"]
-                temperature = measurements.get("temperature")
-                humidity = measurements.get("humidity")
-
             motion_sensors: dict[str, MotionSensor] = {}
             if dev["motionSensors"]:  # Key is always present
                 sensor: dict[str, Any]
@@ -241,15 +222,11 @@ class SensiboClient:
                     motion_sensors[sensor["id"]] = MotionSensor(
                         id=sensor["id"],
                         alive=connection.get("isAlive"),
-                        motion=measurement.get("motion"),
                         fw_ver=sensor.get("firmwareVersion"),
                         fw_type=sensor.get("firmwareType"),
                         is_main_sensor=sensor.get("isMainSensor"),
-                        battery_voltage=measurement.get("batteryVoltage"),
-                        humidity=measurement.get("humidity"),
-                        temperature=measurement.get("temperature"),
                         model=sensor.get("productModel"),
-                        rssi=measurement.get("rssi"),
+                        **_motion_sensor_measurement_fields(measurement),
                     )
 
             # Add information for pure devices
@@ -261,11 +238,6 @@ class SensiboClient:
             pure_measure_integration: bool | None = None
             pure_prime_integration: bool | None = None
 
-            # Pure devices has special handling for PM2.5 value
-            # as it represents an AQI value
-            pm25: float | None = None
-            pm25_pure: PureAQI | None = None
-
             if dev["productModel"] == "pure":
                 pure_boost_enabled = pure_conf.get("enabled", False)
                 pure_sensitivity = pure_conf.get("sensitivity", "n").lower()
@@ -275,10 +247,6 @@ class SensiboClient:
                     "measurements_integration", False
                 )
                 pure_prime_integration = pure_conf.get("prime_integration", False)
-                if (_pm25 := measure.get("pm25")) is not None:
-                    pm25_pure = PureAQI(_pm25)
-            else:
-                pm25 = measure.get("pm25")
 
             # Binary sensors for main device
             room_occupied: bool | None = dev["roomIsOccupied"]
@@ -380,11 +348,7 @@ class SensiboClient:
                 serial=serial,
                 name=name,
                 ac_states=ac_states,
-                temp=temperature,
-                feelslike=feelslike,
-                humidity=humidity,
-                tvoc=tvoc,
-                co2=co2,
+                **_measurement_fields(dev),
                 target_temp=target_temperature,
                 hvac_mode=hvac_mode,
                 device_on=running,
@@ -423,8 +387,6 @@ class SensiboClient:
                 pure_measure_integration=pure_measure_integration,
                 pure_prime_integration=pure_prime_integration,
                 pure_conf=pure_conf,
-                pm25=pm25,
-                pm25_pure=pm25_pure,
                 room_occupied=room_occupied,
                 update_available=update_available,
                 filter_clean=filter_clean,
@@ -440,9 +402,6 @@ class SensiboClient:
                 smart_low_state=smart_low_state,
                 smart_high_state=smart_high_state,
                 schedules=schedules,
-                etoh=etoh,
-                iaq=iaq,
-                rcda=rcda,
                 location_id=location,
                 location_name=location_name,
                 anti_mold_running=anti_mold_running,
@@ -645,7 +604,7 @@ class SensiboClient:
         headers = {"Accept": "text/event-stream", "X-Api-Key": self.api_key}
         timeout = ClientTimeout(
             total=None,
-            sock_connect=STREAM_CONNECT_TIMEOUT,
+            connect=STREAM_CONNECT_TIMEOUT,
             sock_read=STREAM_READ_TIMEOUT,
         )
         async with self._session.get(
@@ -799,34 +758,60 @@ def update_measurements(data: SensiboData, event: SensiboEvent) -> bool:
         if sensor is None or raw_sensor is None:
             return False
         raw_sensor["measurements"].update(measurements)
-        measurement: dict[str, Any] = raw_sensor["measurements"]
-        sensor.motion = measurement.get("motion")
-        sensor.battery_voltage = measurement.get("batteryVoltage")
-        sensor.humidity = measurement.get("humidity")
-        sensor.temperature = measurement.get("temperature")
-        sensor.rssi = measurement.get("rssi")
+        for field, value in _motion_sensor_measurement_fields(
+            raw_sensor["measurements"]
+        ).items():
+            setattr(sensor, field, value)
         main_sensor: dict[str, Any] | None = dev["mainMeasurementsSensor"]
         if main_sensor and main_sensor.get("id") == event.id:
             main_sensor["measurements"].update(measurements)
 
-    measure: dict[str, Any] = dev["measurements"]
-    device.temp = measure.get("temperature")
-    device.feelslike = measure.get("feelsLike")
-    device.humidity = measure.get("humidity")
-    device.tvoc = measure.get("tvoc")
-    device.co2 = measure.get("co2")
-    device.etoh = measure.get("etoh")
-    device.iaq = measure.get("iaq")
-    device.rcda = measure.get("rcda")
-    if main_sensor := dev["mainMeasurementsSensor"]:
-        device.temp = main_sensor["measurements"].get("temperature")
-        device.humidity = main_sensor["measurements"].get("humidity")
-    if dev["productModel"] == "pure":
-        _pm25 = measure.get("pm25")
-        device.pm25_pure = PureAQI(_pm25) if _pm25 is not None else None
-    else:
-        device.pm25 = measure.get("pm25")
+    for field, value in _measurement_fields(dev).items():
+        setattr(device, field, value)
     return True
+
+
+def _measurement_fields(dev: dict[str, Any]) -> dict[str, Any]:
+    """Return the fields of SensiboDevice that come from the measurements."""
+    measure: dict[str, Any] = dev["measurements"]
+    fields: dict[str, Any] = {
+        "temp": measure.get("temperature"),
+        "feelslike": measure.get("feelsLike"),
+        "humidity": measure.get("humidity"),
+        # Sensors for AirQ + Element model
+        "tvoc": measure.get("tvoc"),
+        "co2": measure.get("co2"),
+        # Information for Element model
+        "etoh": measure.get("etoh"),
+        "iaq": measure.get("iaq"),
+        "rcda": measure.get("rcda"),
+        "pm25": None,
+        "pm25_pure": None,
+    }
+    # Sky plus supports functionality to use motion sensor as sensor for temp and humidity
+    # In that case the user has it as main sensor we will use those temperature and humidity values
+    if main_sensor := dev["mainMeasurementsSensor"]:
+        fields["temp"] = main_sensor["measurements"].get("temperature")
+        fields["humidity"] = main_sensor["measurements"].get("humidity")
+    # Pure devices has special handling for PM2.5 value
+    # as it represents an AQI value
+    if dev["productModel"] == "pure":
+        if (_pm25 := measure.get("pm25")) is not None:
+            fields["pm25_pure"] = PureAQI(_pm25)
+    else:
+        fields["pm25"] = measure.get("pm25")
+    return fields
+
+
+def _motion_sensor_measurement_fields(measurement: dict[str, Any]) -> dict[str, Any]:
+    """Return the fields of MotionSensor that come from its measurements."""
+    return {
+        "motion": measurement.get("motion"),
+        "battery_voltage": measurement.get("batteryVoltage"),
+        "humidity": measurement.get("humidity"),
+        "temperature": measurement.get("temperature"),
+        "rssi": measurement.get("rssi"),
+    }
 
 
 def _retry_after(resp: ClientResponse) -> float | None:

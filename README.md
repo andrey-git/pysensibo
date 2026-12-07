@@ -23,6 +23,8 @@ The Sensibo API has an event stream (Server-Sent Events) that tells when a devic
 changes. With an open stream there is no need to poll the devices frequently:
 
 ```python
+from contextlib import aclosing
+
 from pysensibo import (
     EVENT_CHANGED,
     EVENT_HELLO,
@@ -32,12 +34,15 @@ from pysensibo import (
 )
 
 data = await client.async_get_devices_data()
-async for event in client.async_stream_events():
-    if event.name == EVENT_MEASUREMENTS and update_measurements(data, event):
-        continue  # data has the new measurements
-    if event.name in (EVENT_HELLO, EVENT_CHANGED, EVENT_MEASUREMENTS):
-        data = await client.async_get_devices_data()
+async with aclosing(client.async_stream_events()) as events:
+    async for event in events:
+        if event.name == EVENT_MEASUREMENTS and update_measurements(data, event):
+            continue  # data has the new measurements
+        if event.name in (EVENT_HELLO, EVENT_CHANGED, EVENT_MEASUREMENTS):
+            data = await client.async_get_devices_data()
 ```
+
+`aclosing` closes the connection at once when the loop stops before the stream ends.
 
 Each event is a `SensiboEvent`: `name` is one of the names below and `data` is the
 JSON object of the event. `id` is the device or the motion sensor of the event, and
@@ -50,7 +55,9 @@ JSON object of the event. `id` is the device or the motion sensor of the event, 
   returns `False` when the device or the motion sensor is not in the data: get the
   devices again in that case.
 - `changed`: something else changed on the device (the AC state, a timer, the
-  connection...), get the devices again.
+  connection, the room occupancy...), get the devices again. The room occupancy
+  (`room_occupied`) is not in the measurements of an event: when it changes, the API
+  sends a `changed` event.
 - `resync`: the API closes the stream, open it again.
 
 The iteration stops when the API closes the stream (at least one time in some

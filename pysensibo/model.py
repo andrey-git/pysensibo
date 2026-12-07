@@ -117,7 +117,7 @@ class SensiboDevice:
     auto_off_minutes: int | None
 
 
-@dataclass
+@dataclass(frozen=True)
 class SensiboEvent:
     """Dataclass for an event of the event stream."""
 
