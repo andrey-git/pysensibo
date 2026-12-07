@@ -117,6 +117,26 @@ class SensiboDevice:
     auto_off_minutes: int | None
 
 
+@dataclass(frozen=True)
+class SensiboEvent:
+    """Dataclass for an event of the event stream."""
+
+    name: str
+    data: dict[str, Any]
+
+    @property
+    def id(self) -> str | None:
+        """Return the id of the device or motion sensor of the event."""
+        uid: str | None = self.data.get("id")
+        return uid
+
+    @property
+    def device_id(self) -> str | None:
+        """Return the id of the device, also for an event of its motion sensor."""
+        uid: str | None = self.data.get("podId") or self.data.get("id")
+        return uid
+
+
 @dataclass
 class MotionSensor:
     """Dataclass for motionsensors."""
