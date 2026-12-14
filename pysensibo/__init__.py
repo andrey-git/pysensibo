@@ -3,13 +3,21 @@
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from typing import Any
 
 from aiohttp import ClientResponse, ClientSession, ClientTimeout
 
-from .exceptions import AuthenticationError, SensiboError
-from .model import MotionSensor, PureAQI, Schedules, SensiboData, SensiboDevice
+from .exceptions import AuthenticationError, SensiboError, StreamUnavailableError
+from .model import (
+    MotionSensor,
+    PureAQI,
+    Schedules,
+    SensiboData,
+    SensiboDevice,
+    SensiboEvent,
+)
 
 APIV1 = "https://home.sensibo.com/api/v1"
 APIV2 = "https://home.sensibo.com/api/v2"
@@ -17,7 +25,17 @@ API_GRAPHQL = "https://home.sensibo.com/graphql/v1"
 
 TIMEOUT = 5 * 60
 HTTP_AUTH_FAILED_STATUS_CODES = {401, 403}
+HTTP_STREAM_UNAVAILABLE_STATUS_CODES = {429, 503}
 MAX_POSSIBLE_STEP = 1000
+
+# The event stream sends a heartbeat every 120 seconds.
+STREAM_CONNECT_TIMEOUT = 30
+STREAM_READ_TIMEOUT = 5 * 60
+
+EVENT_HELLO = "hello"
+EVENT_MEASUREMENTS = "measurements"
+EVENT_CHANGED = "changed"
+EVENT_RESYNC = "resync"
 
 LOGGER = logging.getLogger(__name__)
 
@@ -67,18 +85,6 @@ class SensiboClient:
             mac: str = dev["macAddress"]
             serial: str = dev["serial"]
             name: str = dev["room"]["name"]
-
-            measure: dict[str, Any] = dev["measurements"]
-            temperature: float | None = measure.get("temperature")
-            feelslike: float | None = measure.get("feelsLike")
-            humidity: float | None = measure.get("humidity")
-            # Add in new sensors for AirQ + Element model
-            tvoc: int | None = measure.get("tvoc")
-            co2: int | None = measure.get("co2")
-            # Add information for Element model
-            etoh: float | None = measure.get("etoh")
-            iaq: int | None = measure.get("iaq")
-            rcda: float | None = measure.get("rcda")
 
             location: str = dev["location"]["id"]
             location_name: str = dev["location"]["name"]
@@ -204,13 +210,6 @@ class SensiboClient:
             calibration_temp: float | None = calibration.get("temperature")
             calibration_hum: float | None = calibration.get("humidity")
 
-            # Sky plus supports functionality to use motion sensor as sensor for temp and humidity
-            # In that case the user has it as main sensor we will use those temperature and humidity values
-            if main_sensor := dev["mainMeasurementsSensor"]:
-                measurements = main_sensor["measurements"]
-                temperature = measurements.get("temperature")
-                humidity = measurements.get("humidity")
-
             motion_sensors: dict[str, MotionSensor] = {}
             if dev["motionSensors"]:  # Key is always present
                 sensor: dict[str, Any]
@@ -221,15 +220,11 @@ class SensiboClient:
                     motion_sensors[sensor["id"]] = MotionSensor(
                         id=sensor["id"],
                         alive=connection.get("isAlive"),
-                        motion=measurement.get("motion"),
                         fw_ver=sensor.get("firmwareVersion"),
                         fw_type=sensor.get("firmwareType"),
                         is_main_sensor=sensor.get("isMainSensor"),
-                        battery_voltage=measurement.get("batteryVoltage"),
-                        humidity=measurement.get("humidity"),
-                        temperature=measurement.get("temperature"),
                         model=sensor.get("productModel"),
-                        rssi=measurement.get("rssi"),
+                        **_motion_sensor_measurement_fields(measurement),
                     )
 
             # Add information for pure devices
@@ -241,11 +236,6 @@ class SensiboClient:
             pure_measure_integration: bool | None = None
             pure_prime_integration: bool | None = None
 
-            # Pure devices has special handling for PM2.5 value
-            # as it represents an AQI value
-            pm25: float | None = None
-            pm25_pure: PureAQI | None = None
-
             if dev["productModel"] == "pure":
                 pure_boost_enabled = pure_conf.get("enabled", False)
                 pure_sensitivity = pure_conf.get("sensitivity", "n").lower()
@@ -255,10 +245,6 @@ class SensiboClient:
                     "measurements_integration", False
                 )
                 pure_prime_integration = pure_conf.get("prime_integration", False)
-                if (_pm25 := measure.get("pm25")) is not None:
-                    pm25_pure = PureAQI(_pm25)
-            else:
-                pm25 = measure.get("pm25")
 
             # Binary sensors for main device
             room_occupied: bool | None = dev["roomIsOccupied"]
@@ -360,11 +346,7 @@ class SensiboClient:
                 serial=serial,
                 name=name,
                 ac_states=ac_states,
-                temp=temperature,
-                feelslike=feelslike,
-                humidity=humidity,
-                tvoc=tvoc,
-                co2=co2,
+                **_measurement_fields(dev),
                 target_temp=target_temperature,
                 hvac_mode=hvac_mode,
                 device_on=running,
@@ -403,8 +385,6 @@ class SensiboClient:
                 pure_measure_integration=pure_measure_integration,
                 pure_prime_integration=pure_prime_integration,
                 pure_conf=pure_conf,
-                pm25=pm25,
-                pm25_pure=pm25_pure,
                 room_occupied=room_occupied,
                 update_available=update_available,
                 filter_clean=filter_clean,
@@ -420,9 +400,6 @@ class SensiboClient:
                 smart_low_state=smart_low_state,
                 smart_high_state=smart_high_state,
                 schedules=schedules,
-                etoh=etoh,
-                iaq=iaq,
-                rcda=rcda,
                 location_id=location,
                 location_name=location_name,
                 anti_mold_running=anti_mold_running,
@@ -620,6 +597,30 @@ class SensiboClient:
             data["reason"] = "StateCorrectionByUser"
         return await self._patch(APIV2 + f"/pods/{uid}/acStates/{name}", params, data)
 
+    async def async_stream_events(self) -> AsyncIterator[SensiboEvent]:
+        """Yield the events of the event stream until the API closes it."""
+        headers = {"Accept": "text/event-stream", "X-Api-Key": self.api_key}
+        timeout = ClientTimeout(
+            total=None,
+            connect=STREAM_CONNECT_TIMEOUT,
+            sock_read=STREAM_READ_TIMEOUT,
+        )
+        async with self._session.get(
+            APIV2 + "/stream", headers=headers, timeout=timeout
+        ) as resp:
+            if resp.status in HTTP_AUTH_FAILED_STATUS_CODES:
+                raise AuthenticationError("Invalid API key")
+            if resp.status in HTTP_STREAM_UNAVAILABLE_STATUS_CODES:
+                raise StreamUnavailableError(
+                    f"Event stream is not available: {resp.status}",
+                    retry_after=_retry_after(resp),
+                )
+            if resp.status != 200:
+                error = await resp.text()
+                raise SensiboError(f"API error: {error}")
+            async for event in _parse_events(resp.content.iter_any()):
+                yield event
+
     async def _get(
         self, path: str, params: dict[str, Any], retry: int = 3
     ) -> dict[str, Any]:
@@ -724,3 +725,128 @@ class SensiboClient:
         except Exception as error:
             raise SensiboError(f"Could not return json {error}") from error
         return response
+
+
+def update_measurements(data: SensiboData, event: SensiboEvent) -> bool:
+    """Update data with a measurements event, False if its device is unknown."""
+    measurements = event.data.get("measurements")
+    device_id = event.device_id
+    if not isinstance(measurements, dict) or device_id is None:
+        return False
+    device = data.parsed.get(device_id)
+    dev: dict[str, Any] | None = next(
+        (_dev for _dev in data.raw.get("result", []) if _dev["id"] == device_id),
+        None,
+    )
+    if device is None or dev is None:
+        return False
+
+    if event.id == device_id:
+        dev["measurements"].update(measurements)
+    else:
+        sensor = (device.motion_sensors or {}).get(event.id or "")
+        raw_sensor: dict[str, Any] | None = next(
+            (
+                _sensor
+                for _sensor in dev["motionSensors"] or []
+                if _sensor["id"] == event.id
+            ),
+            None,
+        )
+        if sensor is None or raw_sensor is None:
+            return False
+        raw_sensor["measurements"].update(measurements)
+        for field, value in _motion_sensor_measurement_fields(
+            raw_sensor["measurements"]
+        ).items():
+            setattr(sensor, field, value)
+        main_sensor: dict[str, Any] | None = dev["mainMeasurementsSensor"]
+        if main_sensor and main_sensor.get("id") == event.id:
+            main_sensor["measurements"].update(measurements)
+
+    for field, value in _measurement_fields(dev).items():
+        setattr(device, field, value)
+    return True
+
+
+def _measurement_fields(dev: dict[str, Any]) -> dict[str, Any]:
+    """Return the fields of SensiboDevice that come from the measurements."""
+    measure: dict[str, Any] = dev["measurements"]
+    fields: dict[str, Any] = {
+        "temp": measure.get("temperature"),
+        "feelslike": measure.get("feelsLike"),
+        "humidity": measure.get("humidity"),
+        # Sensors for AirQ + Element model
+        "tvoc": measure.get("tvoc"),
+        "co2": measure.get("co2"),
+        # Information for Element model
+        "etoh": measure.get("etoh"),
+        "iaq": measure.get("iaq"),
+        "rcda": measure.get("rcda"),
+        "pm25": None,
+        "pm25_pure": None,
+    }
+    # Sky plus supports functionality to use motion sensor as sensor for temp and humidity
+    # In that case the user has it as main sensor we will use those temperature and humidity values
+    if main_sensor := dev["mainMeasurementsSensor"]:
+        fields["temp"] = main_sensor["measurements"].get("temperature")
+        fields["humidity"] = main_sensor["measurements"].get("humidity")
+    # Pure devices has special handling for PM2.5 value
+    # as it represents an AQI value
+    if dev["productModel"] == "pure":
+        if (_pm25 := measure.get("pm25")) is not None:
+            fields["pm25_pure"] = PureAQI(_pm25)
+    else:
+        fields["pm25"] = measure.get("pm25")
+    return fields
+
+
+def _motion_sensor_measurement_fields(measurement: dict[str, Any]) -> dict[str, Any]:
+    """Return the fields of MotionSensor that come from its measurements."""
+    return {
+        "motion": measurement.get("motion"),
+        "battery_voltage": measurement.get("batteryVoltage"),
+        "humidity": measurement.get("humidity"),
+        "temperature": measurement.get("temperature"),
+        "rssi": measurement.get("rssi"),
+    }
+
+
+def _retry_after(resp: ClientResponse) -> float | None:
+    """Return the seconds of the Retry-After header of a response."""
+    try:
+        return float(resp.headers["Retry-After"])
+    except (KeyError, ValueError):
+        return None
+
+
+async def _parse_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[SensiboEvent]:
+    """Parse Server-Sent Events from the chunks of a response."""
+    buffer = b""
+    name = ""
+    data_lines: list[str] = []
+    async for chunk in chunks:
+        buffer += chunk
+        *lines, buffer = buffer.split(b"\n")
+        for raw_line in lines:
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+            if line:
+                # A line that starts with a colon is a comment (the heartbeat).
+                field, _, value = line.partition(":")
+                value = value.removeprefix(" ")
+                if field == "event":
+                    name = value
+                elif field == "data":
+                    data_lines.append(value)
+                continue
+            # An empty line ends the event.
+            if data_lines:
+                try:
+                    data = json.loads("\n".join(data_lines))
+                except ValueError:
+                    LOGGER.debug("Event %s without JSON data: %s", name, data_lines)
+                    data = None
+                if isinstance(data, dict):
+                    yield SensiboEvent(name=name or "message", data=data)
+            name = ""
+            data_lines = []
